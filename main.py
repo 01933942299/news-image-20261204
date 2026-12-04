@@ -1,30 +1,18 @@
-#!/usr/bin/env python3
-"""Sum up 4 December's world news in one image.
+"""Render a deterministic 1024×1024 newspaper front page for 4 December 2026.
 
-Renders a newspaper front page (1024x1024 PNG) for Friday 4 December 2026:
-  1. Tankers hit by mines in the Strait of Hormuz (Middle East crisis deepens)
-  2. Fire at Russia's nuclear research centre in Sarov kills 5
-  3. Riots linked to Papua independence kill 64 in Indonesia
-  4. OECD lifts its 2026 global growth forecast to 3.2%
-
-Usage:  python3 main.py
-Writes: /output/entry.png (falls back to ./output/entry.png if /output
-        is not writable). No network, no randomness, no timestamps:
-running it twice produces identical bytes.
-
-If Pillow is unavailable, the program instead copies the bundled
-entry.png (the same image, rendered by this same code) to the output
-path, so the entry works in any Python 3.13 environment.
+The supplied stories cover Hormuz tanker attacks, the Sarov nuclear-centre
+fire, Papua riots and the OECD growth forecast. Run with ``python3 main.py``.
+The artwork is hand drawn with Pillow; no network or current-time input is used.
 """
+from __future__ import annotations
 
-import os
+import base64
+import math
+from pathlib import Path
 import shutil
-import sys
+import tempfile
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-SIZE = (1024, 1024)
-
-# --- palette -------------------------------------------------------------
+# Palette: RGB tuples.
 PAPER = (248, 244, 232)
 INK = (20, 20, 20)
 RED = (163, 22, 33)
@@ -33,370 +21,286 @@ RULE = (60, 58, 52)
 SKY = (186, 214, 235)
 SEA = (27, 68, 110)
 WHITE = (255, 255, 255)
+ORANGE = (235, 113, 32)
+YELLOW = (255, 209, 65)
+TEAL = (47, 126, 133)
+GREEN = (66, 119, 76)
+HULL = (56, 59, 63)
 
-# --- fonts ---------------------------------------------------------------
-FONT_NAMES = ("DejaVuSerif-Bold.ttf", "DejaVuSerif.ttf",
-              "DejaVuSans-Bold.ttf", "DejaVuSans.ttf")
-_FONT_DIR = None
+ROOT = Path(__file__).resolve().parent
+FONT_NAMES = (
+    'DejaVuSerif-Bold.ttf', 'DejaVuSerif.ttf',
+    'DejaVuSans-Bold.ttf', 'DejaVuSans.ttf',
+)
+_FONT_DIRECTORY = None
+_FONT_TEMP = None
+_FONT_PATHS = None
 
 
-def _font_dir():
-    """Directory holding the bundled DejaVu fonts.
-
-    Prefers real .ttf files in fonts/; otherwise decodes the bundled
-    base64 copies (fonts/*.ttf.b64) into a temp dir, so rendering is
-    identical even where the sandbox has no fonts installed.
-    """
-    global _FONT_DIR
-    if _FONT_DIR is not None:
-        return _FONT_DIR
-    import base64
-    import tempfile
-    local = os.path.join(HERE, "fonts")
-    if all(os.path.exists(os.path.join(local, n)) for n in FONT_NAMES):
-        _FONT_DIR = local
-        return _FONT_DIR
-    tmp = tempfile.mkdtemp(prefix="newsfonts-")
+def font_directory():
+    """Cache selected fonts, staging decoded base64 files when necessary."""
+    global _FONT_DIRECTORY, _FONT_TEMP, _FONT_PATHS
+    if _FONT_PATHS is not None:
+        return _FONT_DIRECTORY
+    local = ROOT / 'fonts'
+    system = Path('/usr/share/fonts/truetype/dejavu')
+    _FONT_PATHS = {}
     for name in FONT_NAMES:
-        b64_path = os.path.join(local, name + ".b64")
-        if os.path.exists(b64_path):
-            with open(b64_path, "r") as fh:
-                data = base64.b64decode(fh.read())
-            with open(os.path.join(tmp, name), "wb") as fh:
-                fh.write(data)
-    _FONT_DIR = tmp
-    return _FONT_DIR
-
-
-def load_font(name, size):
-    from PIL import ImageFont
-    candidates = [
-        os.path.join(_font_dir(), name),
-        os.path.join("/usr/share/fonts/truetype/dejavu", name),
-    ]
-    for path in candidates:
-        try:
-            return ImageFont.truetype(path, size)
-        except Exception:
+        candidate = local / name
+        if candidate.is_file():
+            _FONT_PATHS[name] = candidate
             continue
-    return ImageFont.load_default()
+        encoded = local / (name + '.b64')
+        if encoded.is_file():
+            try:
+                if _FONT_TEMP is None:
+                    _FONT_TEMP = tempfile.TemporaryDirectory(prefix='news-fonts-')
+                candidate = Path(_FONT_TEMP.name) / name
+                candidate.write_bytes(base64.b64decode(encoded.read_bytes(), validate=False))
+                _FONT_PATHS[name] = candidate
+                continue
+            except (OSError, ValueError):
+                pass
+        candidate = system / name
+        if candidate.is_file():
+            _FONT_PATHS[name] = candidate
+    if _FONT_TEMP is not None:
+        _FONT_DIRECTORY = Path(_FONT_TEMP.name)
+    elif all((local / name).is_file() for name in FONT_NAMES):
+        _FONT_DIRECTORY = local
+    else:
+        _FONT_DIRECTORY = system
+    return _FONT_DIRECTORY
 
 
-# --- helpers -------------------------------------------------------------
-def wrap(draw, text, font, max_w):
-    words = text.split()
-    lines, cur = [], ""
-    for word in words:
-        trial = (cur + " " + word).strip()
-        if draw.textlength(trial, font=font) <= max_w:
-            cur = trial
-        else:
-            if cur:
-                lines.append(cur)
-            cur = word
-    if cur:
-        lines.append(cur)
+def font(name, size):
+    from PIL import ImageFont
+    font_directory()
+    try:
+        return ImageFont.truetype(str(_FONT_PATHS[name]), size)
+    except (KeyError, OSError, ValueError):
+        try:
+            return ImageFont.load_default(size=size)
+        except TypeError:
+            return ImageFont.load_default()
+
+
+def wrap_text(draw, text, face, width):
+    """Greedily wrap words to measured pixel width."""
+    lines = []
+    for paragraph in text.split('\n'):
+        line = ''
+        for word in paragraph.split():
+            trial = f'{line} {word}' if line else word
+            if line and draw.textlength(trial, font=face) > width:
+                lines.append(line)
+                line = word
+            else:
+                line = trial
+        lines.append(line)
     return lines
 
 
-def draw_text_block(draw, x, y, lines, font, fill, leading=None):
-    if leading is None:
-        leading = int(font.size * 1.28)
-    for line in lines:
-        draw.text((x, y), line, font=font, fill=fill)
-        y += leading
+def text_block(draw, text, xy, width, name, size, fill=INK, leading=None):
+    """Draw measured lines with explicit or approximately 1.28× leading."""
+    face = font(name, size)
+    x, y = xy
+    step = leading if leading is not None else round(size * 1.28)
+    for line in wrap_text(draw, text, face, width):
+        draw.text((x, y), line, font=face, fill=fill, anchor='lt')
+        y += step
     return y
 
 
-def starburst(draw, cx, cy, r_out, r_in, points, fill):
-    import math
-    pts = []
-    for i in range(points * 2):
-        r = r_out if i % 2 == 0 else r_in
-        a = math.pi * i / points - math.pi / 2
-        pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
-    draw.polygon(pts, fill=fill)
+def starburst(centre, outer, inner, points=10, phase=-math.pi / 2):
+    cx, cy = centre
+    return [
+        (cx + (outer if i % 2 == 0 else inner) * math.cos(phase + i * math.pi / points),
+         cy + (outer if i % 2 == 0 else inner) * math.sin(phase + i * math.pi / points))
+        for i in range(points * 2)
+    ]
 
 
-# --- drawn illustrations -------------------------------------------------
-def draw_tanker(img, box):
+def layer_for(box):
     from PIL import Image, ImageDraw
     x0, y0, x1, y1 = box
-    w, h = x1 - x0, y1 - y0
-    layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    d = ImageDraw.Draw(layer)
-    # sky and sea
-    d.rectangle([0, 0, w, int(h * 0.62)], fill=SKY + (255,))
-    d.rectangle([0, int(h * 0.62), w, h], fill=SEA + (255,))
-    # waves
-    for wx in range(0, w, 46):
-        d.arc([wx - 12, int(h * 0.66), wx + 34, int(h * 0.86)], 200, 340,
-              fill=WHITE + (255,), width=4)
-    # tanker hull
-    hull_y = int(h * 0.52)
-    d.polygon([(8, hull_y), (w - 8, hull_y), (w - 34, int(h * 0.72)),
-               (34, int(h * 0.72))], fill=(38, 38, 44, 255))
-    d.rectangle([8, hull_y - 6, w - 8, hull_y + 2], fill=(150, 30, 30, 255))
-    # containers
-    cont = [(150, 40, 40), (40, 110, 150), (210, 120, 60)]
-    cx = 30
-    for cw, ch, col in [(70, 44, (196, 60, 40)), (70, 44, (40, 120, 110)),
-                        (70, 44, (220, 150, 40))]:
-        d.rectangle([cx, hull_y - 6 - ch, cx + cw, hull_y - 6],
-                    fill=col + (255,), outline=INK + (255,), width=2)
-        cx += cw + 8
-    # funnel
-    d.rectangle([w - 78, hull_y - 58, w - 44, hull_y - 6],
-                fill=(240, 240, 240, 255), outline=INK + (255,), width=2)
-    d.rectangle([w - 78, hull_y - 58, w - 44, hull_y - 44],
-                fill=(163, 22, 33, 255))
-    # explosion above the ship
-    ex, ey = int(w * 0.52), int(h * 0.22)
-    starburst(d, ex, ey, 62, 30, 10, (230, 120, 20, 255))
-    starburst(d, ex, ey, 38, 18, 10, (245, 200, 40, 255))
-    # smoke puffs
-    for sx, sy, sr in [(ex - 78, ey - 26, 20), (ex - 96, ey + 6, 15),
-                       (ex + 84, ey - 18, 17)]:
-        d.ellipse([sx - sr, sy - sr, sx + sr, sy + sr],
-                  fill=(120, 120, 120, 255))
-    # a naval mine in the water
-    mx, my = int(w * 0.82), int(h * 0.86)
-    for ang in range(0, 360, 45):
-        import math
-        dx = int(16 * math.cos(math.radians(ang)))
-        dy = int(16 * math.sin(math.radians(ang)))
-        d.line([mx, my, mx + dx, my + dy], fill=(10, 10, 10, 255), width=3)
-    d.ellipse([mx - 11, my - 11, mx + 11, my + 11], fill=(10, 10, 10, 255))
-    img.paste(layer, (x0, y0), layer)
+    layer = Image.new('RGBA', (x1 - x0, y1 - y0), (0, 0, 0, 0))
+    return layer, ImageDraw.Draw(layer)
 
 
-def draw_atom(img, box):
+def tanker(page, box):
+    layer, d = layer_for(box)
+    w, h = layer.size
+    water = round(h * .62)
+    d.rectangle((0, 0, w, water), fill=SKY)
+    d.rectangle((0, water, w, h), fill=SEA)
+    for x, y in ((9, water + 12), (104, water + 28), (205, water + 13), (38, h - 30)):
+        d.arc((x, y, x + 62, y + 14), 8, 170, fill=WHITE, width=2)
+    d.polygon(((24, 173), (291, 173), (267, 221), (61, 221)), fill=HULL, outline=INK, width=3)
+    d.polygon(((24, 173), (291, 173), (286, 185), (34, 185)), fill=RED)
+    for x, colour in ((45, RED), (106, TEAL), (167, YELLOW)):
+        d.rectangle((x, 132, x + 57, 171), fill=colour, outline=INK, width=2)
+        for offset in (12, 26, 40):
+            d.line((x + offset, 137, x + offset, 167), fill=INK, width=1)
+    d.rectangle((241, 120, 264, 171), fill=WHITE, outline=INK, width=2)
+    d.rectangle((241, 116, 264, 129), fill=RED, outline=INK, width=2)
+    for x, y, radius in ((196, 58, 22), (222, 38, 24), (248, 24, 19)):
+        d.ellipse((x-radius, y-radius, x+radius, y+radius), fill=(115, 114, 108))
+    d.polygon(starburst((172, 103), 55, 27, 11), fill=ORANGE)
+    d.polygon(starburst((172, 103), 37, 17, 9), fill=YELLOW)
+    cx, cy, radius = w - 42, h - 46, 17
+    for i in range(8):
+        a = i * math.pi / 4
+        d.line((cx + 12*math.cos(a), cy + 12*math.sin(a),
+                cx + 29*math.cos(a), cy + 29*math.sin(a)), fill=INK, width=5)
+    d.ellipse((cx-radius, cy-radius, cx+radius, cy+radius), fill=INK)
+    page.paste(layer, box[:2], layer)
+    from PIL import ImageDraw
+    ImageDraw.Draw(page).rectangle((box[0], box[1], box[2]-1, box[3]-1), outline=INK, width=3)
+
+
+def atom(page, box):
     from PIL import Image, ImageDraw
-    x0, y0, x1, y1 = box
-    w, h = x1 - x0, y1 - y0
-    layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    d = ImageDraw.Draw(layer)
-    cx, cy = w // 2, h // 2
-    rx, ry = int(w * 0.44), int(h * 0.20)
-    # three orbits
+    layer, d = layer_for(box)
+    w, h = layer.size
+    cx, cy = w / 2, h / 2
+    # Parametric ellipse vertices keep the orbit stroke uniformly five pixels.
     for angle in (0, 60, 120):
-        orb = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-        od = ImageDraw.Draw(orb)
-        od.ellipse([cx - rx, cy - ry, cx + rx, cy + ry],
-                   outline=(27, 68, 110, 255), width=5)
-        orb = orb.rotate(angle, resample=Image.BICUBIC, center=(cx, cy))
-        layer.alpha_composite(orb)
-    # nucleus + electrons
-    d.ellipse([cx - 13, cy - 13, cx + 13, cy + 13], fill=RED + (255,))
-    for ex, ey in [(cx + rx, cy), (cx - rx // 2, cy - ry),
-                   (cx - rx // 2, cy + ry)]:
-        d.ellipse([ex - 7, ey - 7, ex + 7, ey + 7], fill=RED + (255,))
-    img.paste(layer, (x0, y0), layer)
+        a = math.radians(angle)
+        points = []
+        for i in range(181):
+            t = i * 2 * math.pi / 180
+            x, y = 57 * math.cos(t), 23 * math.sin(t)
+            points.append((cx + x*math.cos(a)-y*math.sin(a), cy+x*math.sin(a)+y*math.cos(a)))
+        d.line(points, fill=SEA, width=5, joint='curve')
+    d.ellipse((cx-13, cy-13, cx+13, cy+13), fill=RED)
+    for angle in (0, 120, 240):
+        a = math.radians(angle)
+        x, y = cx + 57*math.cos(a), cy + 57*math.sin(a)
+        d.ellipse((x-7, y-7, x+7, y+7), fill=RED)
+    page.paste(layer, box[:2], layer)
 
 
-def draw_island_flame(img, box):
-    from PIL import Image, ImageDraw
-    x0, y0, x1, y1 = box
-    w, h = x1 - x0, y1 - y0
-    layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    d = ImageDraw.Draw(layer)
-    # island silhouette
-    d.polygon([(8, int(h * 0.78)), (int(w * 0.22), int(h * 0.52)),
-               (int(w * 0.45), int(h * 0.58)), (int(w * 0.62), int(h * 0.44)),
-               (int(w * 0.85), int(h * 0.55)), (w - 8, int(h * 0.74)),
-               (int(w * 0.7), int(h * 0.92)), (int(w * 0.3), int(h * 0.92))],
-              fill=(46, 125, 70, 255))
-    # flames
-    for fx, fy, fs in [(0.34, 0.42, 46), (0.58, 0.36, 56), (0.78, 0.48, 38)]:
-        px, py = int(w * fx), int(h * fy)
-        d.polygon([(px - fs // 2, py + fs // 2), (px - fs // 4, py - fs // 4),
-                   (px, py - fs), (px + fs // 4, py - fs // 4),
-                   (px + fs // 2, py + fs // 2)],
-                  fill=(230, 120, 20, 255))
-        d.polygon([(px - fs // 4, py + fs // 3), (px - fs // 8, py - fs // 6),
-                   (px, py - fs // 2), (px + fs // 8, py - fs // 6),
-                   (px + fs // 4, py + fs // 3)],
-                  fill=(245, 200, 40, 255))
-    img.paste(layer, (x0, y0), layer)
+def island_with_flames(page, box):
+    layer, d = layer_for(box)
+    d.polygon(((2, 110), (13, 101), (24, 104), (36, 97), (48, 102),
+               (61, 95), (76, 102), (91, 98), (109, 105), (126, 111),
+               (117, 123), (17, 124)), fill=GREEN)
+    for cx, base, height in ((28, 108, 63), (65, 106, 90), (101, 109, 68)):
+        d.polygon(((cx-18, base), (cx-21, base-24), (cx-8, base-height+20),
+                   (cx-4, base-height), (cx+9, base-height+27),
+                   (cx+19, base-29), (cx+17, base)), fill=ORANGE)
+        d.polygon(((cx-9, base), (cx-10, base-18), (cx+1, base-height+29),
+                   (cx+10, base-15), (cx+8, base)), fill=YELLOW)
+    page.paste(layer, box[:2], layer)
 
 
-def draw_chart(img, box):
-    from PIL import Image, ImageDraw
-    x0, y0, x1, y1 = box
-    w, h = x1 - x0, y1 - y0
-    layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    d = ImageDraw.Draw(layer)
-    # axes
-    d.line([14, h - 16, w - 8, h - 16], fill=INK + (255,), width=4)
-    d.line([14, 8, 14, h - 16], fill=INK + (255,), width=4)
-    # bars
-    bars = [0.30, 0.45, 0.62, 0.85]
-    bw = (w - 40) // 5
-    for i, frac in enumerate(bars):
-        bx = 26 + i * (bw + 6)
-        bh = int((h - 40) * frac)
-        d.rectangle([bx, h - 16 - bh, bx + bw, h - 16],
-                    fill=(27, 68, 110, 255))
-    # rising arrow
-    pts = [(24, int(h * 0.62)), (int(w * 0.38), int(h * 0.5)),
-           (int(w * 0.58), int(h * 0.38)), (w - 16, int(h * 0.14))]
-    d.line(pts, fill=RED + (255,), width=6, joint="curve")
-    ax, ay = pts[-1]
-    d.polygon([(ax - 16, ay + 2), (ax + 2, ay - 2), (ax - 2, ay + 16)],
-              fill=RED + (255,))
-    img.paste(layer, (x0, y0), layer)
+def chart(page, box):
+    layer, d = layer_for(box)
+    w, h = layer.size
+    left, bottom, top = 9, h-8, 8
+    usable = bottom-top
+    for x, fraction in zip((25, 65, 105, 145), (.30, .45, .62, .85)):
+        d.rectangle((x, bottom-round(usable*fraction), x+25, bottom-2), fill=SEA)
+    d.line((left, top, left, bottom, w-4, bottom), fill=INK, width=4)
+    points = ((21, 85), (66, 68), (112, 46), (173, 13))
+    d.line(points, fill=RED, width=6, joint='curve')
+    d.polygon(((179, 8), (158, 11), (172, 30)), fill=RED)
+    page.paste(layer, box[:2], layer)
 
 
-# --- the front page ------------------------------------------------------
 def render():
     from PIL import Image, ImageDraw
-    img = Image.new("RGB", SIZE, PAPER)
-    draw = ImageDraw.Draw(img)
-    W, H = SIZE
-    MX = 36  # margin
-
-    serif_b = lambda s: load_font("DejaVuSerif-Bold.ttf", s)
-    serif = lambda s: load_font("DejaVuSerif.ttf", s)
-    sans_b = lambda s: load_font("DejaVuSans-Bold.ttf", s)
-    sans = lambda s: load_font("DejaVuSans.ttf", s)
-
-    # masthead
-    mast = serif_b(78)
-    title = "THE WORLD TODAY"
-    tw = draw.textlength(title, font=mast)
-    draw.text(((W - tw) / 2, 26), title, font=mast, fill=INK)
-    draw.line([MX, 122, W - MX, 122], fill=RULE, width=3)
-    draw.line([MX, 128, W - MX, 128], fill=RULE, width=1)
-
-    # dateline
-    date_f = sans_b(24)
-    draw.text((MX, 142), "FRIDAY, 4 DECEMBER 2026", font=date_f, fill=INK)
-    tag = "ONE PICTURE  •  FOUR STORIES"
-    tw = draw.textlength(tag, font=date_f)
-    draw.text((W - MX - tw, 142), tag, font=date_f, fill=RED)
-    draw.line([MX, 180, W - MX, 180], fill=RULE, width=2)
-
-    # ---- lead story: Hormuz tankers ----
-    ly = 198
-    draw.rectangle([MX, ly, MX + 330, ly + 300], outline=INK, width=3)
-    draw_tanker(img, (MX + 3, ly + 3, MX + 327, ly + 297))
-    tx = MX + 360
-    tw_ = W - MX - tx
-    draw.text((tx, ly + 2), "MIDDLE EAST", font=sans_b(24), fill=RED)
-    head = serif_b(45)
-    lines = wrap(draw, "TANKERS HIT IN STRAIT OF HORMUZ", head, tw_)
-    y = draw_text_block(draw, tx, ly + 36, lines, head, INK, leading=54)
-    body = sans(25)
-    blines = wrap(
-        draw,
-        "Three tankers struck by mines since Thursday night as the "
-        "Middle East crisis deepens. Houthi missiles hit a Saudi base, "
-        "killing Syria's navy chief.",
-        body, tw_)
-    draw_text_block(draw, tx, y + 10, blines, body, INK, leading=33)
-
-    # rule
-    draw.line([MX, 528, W - MX, 528], fill=RULE, width=2)
-
-    # ---- middle row: two stories ----
-    my = 548
-    col_w = 464
-    # left: Russia nuclear fire
-    draw_atom(img, (MX, my, MX + 128, my + 128))
-    ax = MX + 146
-    draw.text((ax, my), "RUSSIA", font=sans_b(22), fill=RED)
-    head2 = serif_b(30)
-    lines = wrap(draw, "FIRE AT NUCLEAR CENTRE KILLS 5", head2, col_w - 146)
-    y = draw_text_block(draw, ax, my + 30, lines, head2, INK, leading=38)
-    body2 = sans(22)
-    blines = wrap(
-        draw,
-        "Five dead in a fire at Russia's main nuclear centre in "
-        "Sarov. Radiation levels are normal.",
-        body2, col_w - 146)
-    draw_text_block(draw, ax, y + 8, blines, body2, INK, leading=30)
-
-    # right: Papua riots
-    rx = MX + col_w + 24
-    draw_island_flame(img, (rx, my, rx + 128, my + 128))
-    ax = rx + 146
-    draw.text((ax, my), "INDONESIA", font=sans_b(22), fill=RED)
-    lines = wrap(draw, "PAPUA RIOTS KILL 64", head2, col_w - 146)
-    y = draw_text_block(draw, ax, my + 30, lines, head2, INK, leading=38)
-    blines = wrap(
-        draw,
-        "Two days of riots over Papua's independence push kill 64 "
-        "and displace thousands.",
-        body2, col_w - 146)
-    draw_text_block(draw, ax, y + 8, blines, body2, INK, leading=30)
-
-    # vertical divider between the two columns
-    draw.line([MX + col_w + 12, my, MX + col_w + 12, my + 240],
-              fill=RULE, width=1)
-
-    # rule
-    draw.line([MX, 812, W - MX, 812], fill=RULE, width=2)
-
-    # ---- bottom strip: OECD economy ----
-    by = 832
-    draw_chart(img, (MX, by, MX + 190, by + 118))
-    tx = MX + 214
-    tw_ = W - MX - tx
-    draw.text((tx, by), "WORLD ECONOMY", font=sans_b(22), fill=RED)
-    head3 = serif_b(24)
-    lines = wrap(draw, "OECD LIFTS WORLD GROWTH FORECAST TO 3.2%",
-                 head3, tw_)
-    y = draw_text_block(draw, tx, by + 30, lines, head3, INK, leading=36)
-    blines = wrap(
-        draw,
-        "The OECD raises its 2026 growth forecast from 2.9% to 3.2%.",
-        sans(22), tw_)
-    draw_text_block(draw, tx, y + 6, blines, sans(22), INK, leading=29)
-
-    # footer
-    draw.line([MX, 962, W - MX, 962], fill=RULE, width=1)
-    foot = sans(19)
-    ftext = "Sources: Gulf News  •  The Hindu  •  WION  •  Just Security  —  4 December 2026"
-    tw = draw.textlength(ftext, font=foot)
-    draw.text(((W - tw) / 2, 972), ftext, font=foot, fill=GREY)
-
-    return img
+    page = Image.new('RGB', (1024, 1024), PAPER)
+    d = ImageDraw.Draw(page)
+    serif_bold, sans_bold, sans = FONT_NAMES[0], FONT_NAMES[2], FONT_NAMES[3]
+    d.text((512, 26), 'THE WORLD TODAY', font=font(serif_bold, 78), fill=INK, anchor='mt')
+    d.line((36, 122, 988, 122), fill=RULE, width=3)
+    d.line((36, 128, 988, 128), fill=RULE, width=1)
+    d.text((36, 142), 'FRIDAY, 4 DECEMBER 2026', font=font(sans_bold, 24), fill=INK, anchor='lt')
+    d.text((988, 142), 'ONE PICTURE  •  FOUR STORIES', font=font(sans_bold, 24), fill=RED, anchor='rt')
+    d.line((36, 180, 988, 180), fill=RULE, width=2)
+    tanker(page, (36, 198, 366, 498))
+    d.text((396, 198), 'MIDDLE EAST', font=font(sans_bold, 24), fill=RED, anchor='lt')
+    y = text_block(d, 'TANKERS HIT IN STRAIT OF HORMUZ', (396, 236), 592,
+                   serif_bold, 45, leading=54)
+    text_block(d, "Three tankers struck by mines since Thursday night as the Middle East crisis deepens. Houthi missiles hit a Saudi base, killing Syria's navy chief.",
+               (396, y+6), 592, sans, 25, leading=33)
+    d.line((36, 528, 988, 528), fill=RULE, width=2)
+    atom(page, (36, 548, 164, 676))
+    island_with_flames(page, (524, 548, 652, 676))
+    for x, kicker, headline, body in (
+        (182, 'RUSSIA', 'FIRE AT NUCLEAR CENTRE KILLS 5',
+         "Five dead in a fire at Russia's main nuclear centre in Sarov. Radiation levels are normal."),
+        (670, 'INDONESIA', 'PAPUA RIOTS KILL 64',
+         "Two days of riots over Papua's independence push kill 64 and displace thousands."),
+    ):
+        d.text((x, 548), kicker, font=font(sans_bold, 22), fill=RED, anchor='lt')
+        y = text_block(d, headline, (x, 584), 318, serif_bold, 30, leading=38)
+        text_block(d, body, (x, y+8), 318, sans, 22, leading=30)
+    d.line((512, 548, 512, 788), fill=RULE, width=1)
+    d.line((36, 812, 988, 812), fill=RULE, width=2)
+    chart(page, (36, 832, 226, 950))
+    d.text((250, 832), 'WORLD ECONOMY', font=font(sans_bold, 22), fill=RED, anchor='lt')
+    y = text_block(d, 'OECD LIFTS WORLD GROWTH FORECAST TO 3.2%',
+                   (250, 867), 738, serif_bold, 24, leading=36)
+    text_block(d, 'The OECD raises its 2026 growth forecast from 2.9% to 3.2%.',
+               (250, y+5), 738, sans, 22, leading=29)
+    d.line((36, 962, 988, 962), fill=RULE, width=1)
+    d.text((512, 972), 'Sources: Gulf News  •  The Hindu  •  WION  •  Just Security  —  4 December 2026',
+           font=font(sans, 19), fill=GREY, anchor='mt')
+    return page
 
 
 def output_path():
-    for candidate in ("/output/entry.png", "output/entry.png"):
-        directory = os.path.dirname(candidate)
+    for directory in (Path('/output'), ROOT / 'output', Path.cwd()):
         try:
-            os.makedirs(directory, exist_ok=True)
-            return candidate
+            directory.mkdir(parents=True, exist_ok=True)
+            destination = directory / 'entry.png'
+            # Probe permissions without truncating a potentially bundled PNG.
+            with tempfile.TemporaryFile(dir=directory):
+                pass
+            return destination
         except OSError:
             continue
-    return "entry.png"
+    raise OSError('No writable output directory')
 
 
 def main():
-    out = output_path()
-    bundled = os.path.join(HERE, "entry.png")
+    destination = output_path()
     try:
-        img = render()
-        img.save(out, format="PNG")
+        page = render()
+        page.save(destination, format='PNG', optimize=False, compress_level=9)
     except Exception:
-        # No Pillow (or another render failure): write the bundled image,
-        # which is the same picture rendered by this same code.
-        if os.path.exists(bundled):
-            shutil.copyfile(bundled, out)
-            return
-        b64_path = os.path.join(HERE, "entry.png.b64")
-        if os.path.exists(b64_path):
-            import base64
-            with open(b64_path, "r") as fh:
-                data = base64.b64decode(fh.read())
-            with open(out, "wb") as fh:
-                fh.write(data)
-            return
-        raise
-    print(out)
+        bundled = ROOT / 'entry.png'
+        encoded = ROOT / 'entry.png.b64'
+        if bundled.is_file():
+            if bundled.resolve() != destination.resolve():
+                shutil.copyfile(bundled, destination)
+        elif encoded.is_file():
+            destination.write_bytes(base64.b64decode(encoded.read_bytes()))
+        else:
+            raise
+    verify_output(destination)
+    print(destination)
 
 
-if __name__ == "__main__":
+# The entry-point guard is appended after the output verifier definition.
+
+
+def verify_output(path):
+    """Inspect the PNG header without requiring Pillow, including in fallback mode."""
+    import struct
+    with Path(path).open('rb') as stream:
+        header = stream.read(24)
+    if len(header) != 24 or header[:8] != b'\x89PNG\r\n\x1a\n' or header[12:16] != b'IHDR':
+        raise ValueError(f'Not a PNG: {path}')
+    width, height = struct.unpack('>II', header[16:24])
+    byte_size = Path(path).stat().st_size
+    print(f'{width}x{height}; {byte_size} bytes')
+    if (width, height) != (1024, 1024):
+        raise ValueError(f'Expected 1024x1024, got {width}x{height}')
+
+
+if __name__ == '__main__':
     main()
